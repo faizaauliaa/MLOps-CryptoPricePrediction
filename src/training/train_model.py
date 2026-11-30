@@ -59,7 +59,7 @@ FEATURE_COLUMNS = [
 CONFIGS = [
     {"n_estimators": 100, "learning_rate": 0.05, "num_leaves": 15},
     {"n_estimators": 200, "learning_rate": 0.05, "num_leaves": 31},
-    {"n_estimators": 300, "learning_rate": 0.03, "num_leaves": 15},
+    {"n_estimators": 300, "learning_rate": 0.03, "num_leaves": 31},
 ]
 
 

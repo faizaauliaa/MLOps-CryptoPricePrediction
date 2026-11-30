@@ -2,6 +2,10 @@
 #   mlflow-server : tracking server + model registry (metadata & artefak disimpan di volume)
 #   model-trainer : job sekali jalan, melatih & mendaftarkan model ke mlflow-server
 #   api-service   : API inferensi FastAPI, menarik model production dari mlflow-server
+#   model-serving : MLflow Model Serving (3 replika) + endpoint /metrics
+#   prometheus    : mengumpulkan metrik dari model-serving dan api-service
+#   grafana       : dashboard observability (datasource & dashboard otomatis ter-provision)
+#   load-generator: simulasi beban (profile "load", dijalankan manual)
 #
 # Jalankan seluruh sistem:  docker compose up -d --build
 
@@ -11,7 +15,7 @@ services:
   mlflow-server:
     build:
       context: ./docker/mlflow
-    image: mlops-crypto/mlflow-server:3.17.1++
+    image: mlops-crypto/mlflow-server:3.17.1
     container_name: mlflow-server
     command:
       - mlflow
@@ -92,14 +96,102 @@ services:
       start_period: 30s
     restart: unless-stopped
   model-serving:
-    image: mlops-crypto/btcusdt-model-serving:latest
+    build:
+      context: .
+    image: mlops-crypto/btcusdt-model-serving:monitored
+    command: ["python", "-m", "src.serving.serve"]
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow-server:5000
+      MODEL_NAME: BTCUSDT-LightGBM-Best
+      MODEL_ALIAS: production
+      SERVING_PORT: "8080"
     expose:
       - "8080"
     networks:
       - mlops-net
     deploy:
       replicas: 3
+    depends_on:
+      mlflow-server:
+        condition: service_healthy
+      model-trainer:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
     restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.13.5
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks:
+      - mlops-net
+    depends_on:
+      model-serving:
+        condition: service_started
+      api-service:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.2.7
+    container_name: grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/btcusdt-model-monitoring.json
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    networks:
+      - mlops-net
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    restart: unless-stopped
+
+  load-generator:
+    build:
+      context: .
+    image: mlops-crypto/load-generator:latest
+    command: ["python", "-m", "src.monitoring.load_generator"]
+    profiles: ["load"]
+    environment:
+      TARGET_HOST: model-serving
+      TARGET_PORT: "8080"
+      RPS: ${RPS:-10}
+      DURATION_SECONDS: ${DURATION_SECONDS:-300}
+      DRIFT_FACTOR: ${DRIFT_FACTOR:-1.0}
+      VOLUME_FACTOR: ${VOLUME_FACTOR:-1.0}
+    volumes:
+      - ./data:/app/data:ro
+    networks:
+      - mlops-net
+    depends_on:
+      model-serving:
+        condition: service_healthy
 
 networks:
   mlops-net:
@@ -111,3 +203,7 @@ volumes:
     name: mlops-mlflow-db
   mlflow-artifacts:
     name: mlops-mlflow-artifacts
+  prometheus-data:
+    name: mlops-prometheus-data
+  grafana-data:
+    name: mlops-grafana-data

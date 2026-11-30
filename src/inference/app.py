@@ -19,6 +19,13 @@ from fastapi.responses import JSONResponse
 from mlflow import MlflowClient
 from pydantic import BaseModel, Field
 
+from src.monitoring.prometheus_metrics import (
+    INFERENCE_LATENCY,
+    MODEL_INFO,
+    instrument_app,
+    record_prediction,
+)
+
 
 TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI", "http://mlflow-server:5000")
 MODEL_NAME = os.getenv("MODEL_NAME", "BTCUSDT-LightGBM-Best")
@@ -70,6 +77,7 @@ def load_model_from_registry():
                 loaded_at=datetime.now(timezone.utc).isoformat(),
                 error=None,
             )
+            MODEL_INFO.labels(MODEL_NAME, MODEL_ALIAS, str(version.version)).set(1)
             logger.info(
                 "Model %s versi %s berhasil ditarik dari %s",
                 model_uri, version.version, TRACKING_URI,
@@ -95,6 +103,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+instrument_app(app)
 
 
 class PredictRequest(BaseModel):
@@ -105,7 +114,7 @@ class PredictRequest(BaseModel):
 
 @app.get("/")
 def root():
-    return {"service": "api-service", "docs": "/docs", "health": "/health", "model_info": "/model-info"}
+    return {"service": "api-service", "docs": "/docs", "health": "/health", "model_info": "/model-info", "metrics": "/metrics"}
 
 
 @app.get("/health")
@@ -155,7 +164,11 @@ def predict(request: PredictRequest):
     if missing:
         raise HTTPException(status_code=422, detail=f"Fitur tidak lengkap: {missing}")
 
-    predictions = state["model"].predict(df[FEATURE_COLUMNS].astype("float64"))
+    features = df[FEATURE_COLUMNS].astype("float64")
+    start = time.perf_counter()
+    predictions = state["model"].predict(features)
+    INFERENCE_LATENCY.observe(time.perf_counter() - start)
+    record_prediction(features, predictions)
 
     return {
         "model": f"{MODEL_NAME}@{MODEL_ALIAS}",

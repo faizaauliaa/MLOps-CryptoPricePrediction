@@ -598,3 +598,102 @@ The implementation successfully demonstrates:
 - Docker image generation using `mlflow models build-docker`.
 - Horizontal scaling with three model serving replicas.
 - Replica monitoring and dynamic scaling using Docker Compose.
+
+## Observability and Monitoring Dashboard (Prometheus + Grafana)
+
+The orchestrated system now includes a proactive monitoring stack. Prometheus scrapes metrics from every model container automatically, and Grafana visualizes them in a provisioned dashboard. Operational metrics (latency, throughput, CPU/RAM) and model metrics (prediction distribution and data drift indicators) are monitored side by side.
+
+### Run the Whole System
+
+```bash
+docker compose up -d --build
+```
+
+| URL | Description |
+|---|---|
+| http://localhost:3000 | Grafana (login `admin` / `admin`). The dashboard **BTC/USDT Model Monitoring (LK-11)** opens as the home page |
+| http://localhost:9090/targets | Prometheus scrape targets |
+| http://localhost:5000 | MLflow UI |
+| http://localhost:8000/docs | Inference API (FastAPI) |
+
+In GitHub Codespaces, open these through the **Ports** tab (5000, 8000, 9090, and 3000 are forwarded automatically).
+
+### Monitoring Architecture
+
+```text
+load-generator ──requests──► model-serving (3 replicas) ──pull model──► mlflow-server
+                             api-service                ──pull model──► mlflow-server
+
+prometheus ──scrapes /metrics every 5s──► model-serving (each replica), api-service
+grafana    ──queries──► prometheus
+```
+
+| Service | Role | Port |
+|---|---|---|
+| `model-serving` (3 replicas) | MLflow scoring server (`/ping`, `/invocations`) plus a `/metrics` endpoint. The model is pulled from the registry (`BTCUSDT-LightGBM-Best@production`) at startup | 8080 (internal) |
+| `prometheus` | Scrapes `model-serving` (discovered through Docker DNS, one target per replica), `api-service`, and itself every 5 seconds | 9090 |
+| `grafana` | Prometheus datasource and dashboard are provisioned from `monitoring/grafana/` | 3000 |
+| `load-generator` | Optional workload simulation (`profile: load`), not started by `docker compose up` | - |
+
+Configuration files:
+
+```text
+monitoring/
+├── prometheus/prometheus.yml                         # scrape targets and interval
+└── grafana/
+    ├── provisioning/datasources/prometheus.yml       # Prometheus datasource
+    ├── provisioning/dashboards/dashboards.yml        # dashboard provider
+    └── dashboards/btcusdt-model-monitoring.json      # dashboard definition
+src/serving/serve.py                                  # instrumented MLflow model serving
+src/monitoring/prometheus_metrics.py                  # metric definitions (shared by serving and API)
+src/monitoring/reference_stats.json                   # training data statistics used for drift detection
+src/monitoring/load_generator.py                      # workload simulation
+```
+
+### Exposed Metrics
+
+| Metric | Type | Purpose |
+|---|---|---|
+| `model_http_requests_total{endpoint,method,status}` | Counter | Throughput (RPS) and error rate |
+| `model_http_request_duration_seconds` | Histogram | End-to-end latency (p50/p95/p99) |
+| `model_inference_duration_seconds` | Histogram | Time spent in `model.predict()` only |
+| `process_cpu_seconds_total`, `process_resident_memory_bytes` | Counter, Gauge | CPU and RAM usage per replica |
+| `model_prediction_usdt` | Histogram | Distribution of predicted prices |
+| `model_predicted_change_ratio`, `model_predicted_change_window_mean` | Histogram, Gauge | Predicted change relative to the input close price |
+| `model_input_feature_window_mean{feature}` | Gauge | Mean of the last 200 input values per feature |
+| `model_input_out_of_range_total{feature}`, `model_rows_out_of_range_total` | Counter | Inputs outside the training data range |
+| `model_reference_feature{feature,stat}` | Gauge | Training data statistics (min, max, mean, std) |
+
+### Workload Simulation
+
+Normal traffic (10 requests per second for 5 minutes, spread across the 3 replicas):
+
+```bash
+docker compose run --rm load-generator
+```
+
+Data drift simulation (input prices shifted up by 10%):
+
+```bash
+docker compose run --rm -e DRIFT_FACTOR=1.10 -e DURATION_SECONDS=180 load-generator
+```
+
+The generator resolves `model-serving` through Docker DNS on every request and picks one replica at random, so the traffic distribution per replica is visible in Grafana.
+
+### Verify Monitoring
+
+```bash
+bash scripts/verify_monitoring.sh           # containers, /metrics sample, Prometheus targets, Grafana health
+python3 scripts/prom_query.py targets       # Prometheus scrape status
+```
+
+### Detecting Model Decay
+
+Ground truth (the actual next-hour close) is not available at prediction time, so the dashboard uses proxy indicators:
+
+1. **Input out of training range.** LightGBM cannot extrapolate beyond the price range it was trained on. A rising share of out-of-range inputs is an early warning.
+2. **Drift score per feature.** `(recent input mean - training mean) / training std`. Values beyond ±2 indicate data drift.
+3. **Prediction vs. input price.** If the input price keeps rising while predictions stay flat, the model is no longer following the market.
+4. **Predicted change.** For a one-hour horizon the predicted change should stay within about ±2%. A sustained large negative or positive change indicates biased predictions.
+
+During the drift simulation (`DRIFT_FACTOR=1.10`), 100% of the inputs fell outside the training range, the drift score for `close` reached about +4.7, and the average predicted change dropped to about -7.8%. All of these clearly signal that retraining is needed.

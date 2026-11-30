@@ -6,10 +6,25 @@
       "moby": false
     }
   },
-  "forwardPorts": [5000, 8000],
+  "forwardPorts": [
+    5000,
+    8000,
+    9090,
+    3000
+  ],
   "portsAttributes": {
-    "5000": { "label": "MLflow UI" },
-    "8000": { "label": "API Inferensi" }
+    "5000": {
+      "label": "MLflow UI"
+    },
+    "8000": {
+      "label": "API Inferensi"
+    },
+    "9090": {
+      "label": "Prometheus"
+    },
+    "3000": {
+      "label": "Grafana"
+    }
   },
   "postCreateCommand": "pip install -r requirements.txt"
 }
